@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>파트 일정표</title>
 <link rel="manifest" href="manifest.webmanifest">
+<script src="firebase-config.js"></script>
 <meta name="theme-color" content="#1b2a4e">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -234,7 +235,106 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
      객체로 바꾸세요. (예: 서버 REST API 호출 + 주기적 조회)
    - 저장 구조: sched/config(팀원·이름·휴일·파트점심 설정), entries/{id}(일정), log/{id}(변경기록)
    ===================================================================== */
-if(typeof claude==='undefined'){ window.claude={use:async n=>n==='db'?makeLocalDB():null}; }
+window.claude={use:async n=>n==='db'?await getDB():null};
+
+/* ---------- 팀 저장소 (Firebase Firestore) ----------
+   firebase-config.js 에 설정값이 있으면 Firebase에, 없으면 이 폰(localStorage)에만 저장합니다.
+   저장 위치: teams/{팀코드}/sched/config, entries/{id}, log/{id} */
+let storageMode='local', teamResolve=null;
+const FB_VER='10.12.2';
+const TEAM_RE=/^[a-z0-9_-]{8,40}$/;
+const getTeam=()=>{try{return localStorage.getItem('teamCode')||''}catch(e){return ''}};
+const inviteLink=()=>location.origin+location.pathname+'?team='+getTeam();
+
+function promptTeamCode(){
+  return new Promise(resolve=>{
+    teamResolve=resolve;
+    openModal(`<h2>팀 코드 입력</h2>
+      <p class="hint" style="margin-top:0">같은 팀 코드를 입력한 사람끼리 같은 일정표를 봐요. 처음 만드는 분은 <b>새 코드 만들기</b>를 누르고, 팀원에게 그 코드를 알려 주세요. 영문 소문자·숫자 8자 이상이에요.</p>
+      <input class="linkbox" id="f-team" placeholder="팀 코드 (8자 이상)" autocapitalize="off" autocomplete="off" style="background:#fff">
+      <div class="warn" id="teammsg"></div>
+      <div class="btns"><button class="btn" data-act="teamnew">새 코드 만들기</button><button class="btn pri" data-act="teamgo">시작</button></div>`);
+  });
+}
+function teamNew(){
+  const ch='abcdefghjkmnpqrstuvwxyz23456789'; let c='';
+  const a=new Uint32Array(10); (window.crypto||{getRandomValues:x=>x.forEach((_,i)=>x[i]=Math.random()*4e9)}).getRandomValues(a);
+  a.forEach(n=>{c+=ch[n%ch.length]});
+  $('#f-team').value=c;
+}
+function teamGo(){
+  const v=($('#f-team').value||'').trim().toLowerCase();
+  if(!TEAM_RE.test(v)){const m=$('#teammsg');m.style.color='var(--warn)';m.textContent='영문 소문자·숫자 8자 이상으로 입력해 주세요.';return}
+  try{localStorage.setItem('teamCode',v)}catch(e){}
+  const r=teamResolve; teamResolve=null; closeModal(); if(r) r(v);
+}
+function openTeam(){
+  openModal(`<h2>팀 코드 · 초대</h2>
+    <p class="hint" style="margin-top:0">팀원에게 아래 초대 링크를 보내세요. 링크를 열면 같은 일정표로 바로 들어와요.</p>
+    <input class="linkbox" id="f-inv" readonly value="${esc(inviteLink())}">
+    <div class="btns" style="margin-top:8px"><button class="btn pri" data-act="teamcopy">초대 링크 복사</button></div>
+    <div class="warn" id="teammsg"></div>
+    <p class="hint">팀 코드: <b>${esc(getTeam())}</b><br>코드를 아는 사람은 누구나 일정을 보고 바꿀 수 있어요. 팀 안에서만 공유하세요.</p>
+    <div class="sep"><button class="btn del" style="width:100%" data-act="teamchange">다른 팀 코드로 바꾸기</button></div>
+    <div class="btns"><button class="btn" data-act="close">닫기</button></div>`);
+}
+async function copyInvite(){
+  const i=$('#f-inv'), m=$('#teammsg'); i.focus(); i.select();
+  let ok=false;
+  try{await navigator.clipboard.writeText(i.value);ok=true}catch(e){try{ok=document.execCommand('copy')}catch(e2){}}
+  m.style.color=ok?'var(--leave)':'var(--sub)';
+  m.textContent=ok?'초대 링크를 복사했어요.':'선택된 링크를 길게 눌러 복사해 주세요.';
+}
+function changeTeam(){ try{localStorage.removeItem('teamCode')}catch(e){} location.reload(); }
+
+async function getDB(){
+  const cfg=window.FIREBASE_CONFIG;
+  if(!cfg||!cfg.apiKey||!cfg.projectId){ storageMode='local'; return makeLocalDB(); }
+  try{
+    const q=new URLSearchParams(location.search).get('team');
+    if(q&&TEAM_RE.test(q.toLowerCase())){ localStorage.setItem('teamCode',q.toLowerCase()); history.replaceState(null,'',location.pathname); }
+  }catch(e){}
+  let team=getTeam();
+  if(!TEAM_RE.test(team)) team=await promptTeamCode();
+  try{
+    const [appM,fsM]=await Promise.all([
+      import(`https://www.gstatic.com/firebasejs/${FB_VER}/firebase-app.js`),
+      import(`https://www.gstatic.com/firebasejs/${FB_VER}/firebase-firestore.js`)
+    ]);
+    const app=appM.initializeApp(cfg);
+    let fs;
+    try{ fs=fsM.initializeFirestore(app,{localCache:fsM.persistentLocalCache({tabManager:fsM.persistentMultipleTabManager()})}); }
+    catch(e){ fs=fsM.getFirestore(app); }
+    storageMode='firebase';
+    return makeFirebaseDB(fsM,fs,team);
+  }catch(e){ return null; }
+}
+function makeFirebaseDB(M,fs,team){
+  const base='teams/'+team+'/';
+  const wrapDoc=s=>({id:s.id,exists:s.exists(),data:()=>s.data(),metadata:s.metadata});
+  const wrapQ=s=>({docs:s.docs.map(d=>({id:d.id,data:()=>d.data()})),size:s.size,empty:s.empty,metadata:s.metadata});
+  const online=()=>navigator.onLine!==false;
+  const query=(c,cons=[])=>({
+    where:(f,o,v)=>query(c,cons.concat([M.where(f,o,v)])),
+    orderBy:(f,d)=>query(c,cons.concat([M.orderBy(f,d)])),
+    limit:n=>query(c,cons.concat([M.limit(n)])),
+    _q(){return M.query(M.collection(fs,base+c),...cons)},
+    get(){return M.getDocs(this._q()).then(wrapQ)},
+    onSnapshot(cb,err){return M.onSnapshot(this._q(),{includeMetadataChanges:true},s=>cb(wrapQ(s)),err)}
+  });
+  return {
+    doc:p=>{
+      const ref=()=>M.doc(fs,base+p);
+      return {
+        set:d=>{const pr=M.setDoc(ref(),d); return online()?pr:Promise.resolve()},
+        delete:()=>{const pr=M.deleteDoc(ref()); return online()?pr:Promise.resolve()},
+        get:()=>M.getDoc(ref()).then(wrapDoc),
+        onSnapshot(cb,err){return M.onSnapshot(ref(),{includeMetadataChanges:true},s=>cb(wrapDoc(s)),err)}
+      };
+    },
+    collection:c=>query(c)
+  };
+}
 function makeLocalDB(){
   const KEY='part-schedule-db-v1';
   let store={}; try{store=JSON.parse(localStorage.getItem(KEY)||'{}')}catch(e){}
@@ -352,11 +452,12 @@ async function mutate(fn,text){
   setStatus('저장 중…');
   try{
     for(const op of ops) await dbRetry(op);
-    setStatus('저장됨 (이 브라우저에 저장)');
+    setStatus(storageMode==='firebase'?'저장됨 · 팀원에게 바로 반영돼요':'저장됨 (이 폰에만 저장)');
     return true;
   }catch(e){
-    if(e&&e.code==='invalid_argument'){canWrite=false;setStatus('보기 전용이라 저장되지 않아요. 소유자에게 수정 권한을 요청해 주세요.')}
-    else if(e&&e.code==='quota_exceeded') setStatus('저장 공간이 가득 찼어요. 오래된 일정을 지워 주세요.');
+    if(e&&e.code==='permission-denied'){setStatus('저장 권한이 없어요. 팀 코드(8자 이상)와 Firebase 규칙을 확인해 주세요.')}
+    else if(e&&e.code==='invalid_argument'){canWrite=false;setStatus('보기 전용이라 저장되지 않아요. 소유자에게 수정 권한을 요청해 주세요.')}
+    else if(e&&(e.code==='quota_exceeded'||e.code==='resource-exhausted')) setStatus('무료 사용량을 넘었거나 저장 공간이 가득 찼어요.');
     else setStatus('저장에 실패했어요. 잠시 뒤 다시 시도해 주세요.');
     return false;
   }
@@ -419,7 +520,7 @@ function render(){
 
   $('#tools').innerHTML=TYPES.map(k=>`<button class="pill ${k} ${hidden.has(k)?'off':''}" data-act="toggle" data-type="${k}"><i class="dot"></i>${esc(tl(k))}</button>`).join('')
     +`<button class="pill chk ${onlyMe?'on':''}" data-act="onlyme">내 일정만</button><span class="spacer"></span>`
-    +`<button class="pill" data-act="layout">${layout==='band'?'간단히 보기':'주간표 보기'}</button><button class="pill" data-act="auto">자동 배정</button><button class="pill" data-act="export">내보내기</button><button class="pill" data-act="settings">설정</button>`;
+    +`<button class="pill" data-act="layout">${layout==='band'?'간단히 보기':'주간표 보기'}</button><button class="pill" data-act="auto">자동 배정</button><button class="pill" data-act="export">내보내기</button>${storageMode==='firebase'?'<button class="pill" data-act="team">팀 코드</button>':''}<button class="pill" data-act="settings">설정</button>`;
 
   const byDate={};
   data.entries.forEach(e=>{(byDate[e.date]=byDate[e.date]||[]).push(e)});
@@ -867,7 +968,7 @@ async function saveSettings(){
 /* ---------- events ---------- */
 document.addEventListener('click',async ev=>{
   const ov=$('#ov');
-  if(ev.target===ov){closeModal();return}
+  if(ev.target===ov){if(!teamResolve) closeModal();return}
   const el=ev.target.closest('[data-act],[data-edit],[data-add],[data-day]');
   if(!el) return;
   if(el.dataset.edit){openForm(el.dataset.edit);return}
@@ -891,6 +992,11 @@ document.addEventListener('click',async ev=>{
   else if(a==='fixone')openFixList([el.dataset.id]);
   else if(a==='share')openShare();
   else if(a==='export')openExport();
+  else if(a==='team')openTeam();
+  else if(a==='teamcopy')copyInvite();
+  else if(a==='teamchange')changeTeam();
+  else if(a==='teamgo')teamGo();
+  else if(a==='teamnew')teamNew();
   else if(a==='copytext')copyText();
   else if(a==='copylink')copyLink();
   else if(a==='sharelink')sendLink();
@@ -921,7 +1027,7 @@ document.addEventListener('input',ev=>{
     forced=false; $('#warn').textContent=''; const b=$('#btn-save'); if(b) b.textContent='저장';
   }
 });
-document.addEventListener('keydown',ev=>{if(ev.key==='Escape'&&modalOpen())closeModal()});
+document.addEventListener('keydown',ev=>{if(ev.key==='Escape'&&modalOpen()&&!teamResolve)closeModal()});
 
 /* ---------- boot ---------- */
 loadMe();
